@@ -832,14 +832,28 @@ def _allowlisted(command: str) -> dict:
 
 
 def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
-    """Deny-mode handling for one unattended context (cron / -q / webhook); None = allow."""
+    """Deny-mode handling for one unattended context (cron / -q / webhook); None = allow.
+
+    A denial counts toward the same consecutive-denial breaker the smart gate uses. Without
+    it an unattended run has no stop signal at all: the agent sees a plain ``BLOCKED`` tool
+    result with no escalating text, retries a variation, and — with ``agent.max_turns``
+    unbounded by default — can repeat for as long as the turn lives. Each repeat grows the
+    context it replays, so the loop burns provider spend while doing no work (2026-12-01:
+    849 repeats of one refused command, ~2.35e8 tokens, and a fallback model's balance
+    drained to zero). The breaker's counters are process-local and reset when the command
+    is finally allowed or the session ends (``clear_session``).
+    """
     if ctx.mode() != "deny":
         return None
 
+    session_key = get_current_session_key()
+
     def block(subject: str) -> dict:
+        _record_denial(session_key)
         return {"approved": False, "message": ctx.block_message(
             subject, noun="dangerous commands",
-            advice="Find an alternative approach that avoids this command.")}
+            advice="Find an alternative approach that avoids this command.")
+            + _denial_breaker_addendum(session_key)}
 
     pending = _unapproved_findings(command, _is_permanently_approved)
     if pending is not None:
@@ -848,6 +862,9 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
         if ctx.name == "single_query":
             result.update(pattern_key=keys[0], description=description)
         return result
+    # Nothing left to deny (e.g. a permanent allowlist grant now covers it): the run is making
+    # progress again, so the consecutive-denial streak must not carry into the next refusal.
+    _reset_denials(session_key)
     return None
 
 
